@@ -81,13 +81,6 @@ impl Default for UreqHttp {
 }
 
 impl UreqHttp {
-    fn redirected_url(&self, url: &str, base_url: &str) -> String {
-        self.redirected_base_url.as_deref().map_or_else(
-            || url.to_owned(),
-            |effective_base| replace_base_url(url, base_url, effective_base),
-        )
-    }
-
     fn remember_redirect(&mut self, url: &str, base_url: &str, effective_url: Option<&str>) {
         let Some(actual_url) = effective_url else {
             return;
@@ -112,11 +105,14 @@ impl Http for UreqHttp {
     ) -> Result<GetResponse<Self::Headers, Self::ResponseBody>, HttpError> {
         let response = send_ureq(
             self.agent,
-            Method::Get,
-            url,
+            Attempt {
+                method: Method::Get,
+                url,
+                repository_url: base_url,
+                body: &[],
+                reach: Reach::GitTransport,
+            },
             headers,
-            &[],
-            Reach::GitTransport,
         )?;
         self.remember_redirect(url, base_url, response.effective_url.as_deref());
         Ok(GetResponse {
@@ -132,13 +128,22 @@ impl Http for UreqHttp {
         headers: impl IntoIterator<Item = impl AsRef<str>>,
         _body: PostBodyDataKind,
     ) -> Result<PostResponse<Self::Headers, Self::ResponseBody, Self::PostBody>, HttpError> {
-        let effective_url = self.redirected_url(url, base_url);
+        let (effective_url, repository_url) = self
+            .redirected_base_url
+            .as_deref()
+            .zip(url.strip_prefix(base_url))
+            .map_or_else(
+                || (url.to_owned(), base_url.to_owned()),
+                |(base, tail)| (format!("{base}{tail}"), base.to_owned()),
+            );
         let mut header_lines = headers
             .into_iter()
             .map(|header| header.as_ref().to_owned())
             .collect::<Vec<_>>();
-        let reach = if effective_url != url && !same_request_origin(url, &effective_url) {
+        if repository_url != base_url {
             header_lines.retain(|header| !is_authorization_header(header));
+        }
+        let reach = if effective_url != url && !same_request_origin(url, &effective_url) {
             Reach::Scoped
         } else {
             Reach::GitTransport
@@ -146,6 +151,7 @@ impl Http for UreqHttp {
         let state = Arc::new(Mutex::new(PendingPost {
             agent: self.agent,
             url: effective_url,
+            repository_url,
             headers: header_lines,
             reach,
             request_body: Vec::new(),
@@ -271,12 +277,13 @@ struct PendingResponse {
 }
 
 struct PendingPost {
-    agent:        &'static Agent,
-    url:          String,
-    headers:      Vec<String>,
-    reach:        Reach,
-    request_body: Vec<u8>,
-    response:     Option<Result<PendingResponse, HttpFailure>>,
+    agent:          &'static Agent,
+    url:            String,
+    repository_url: String,
+    headers:        Vec<String>,
+    reach:          Reach,
+    request_body:   Vec<u8>,
+    response:       Option<Result<PendingResponse, HttpFailure>>,
 }
 
 pub(super) struct LazyPostBody {
@@ -437,11 +444,14 @@ fn ensure_pending_response(guard: &mut PendingPost) {
     if guard.response.is_none() {
         let response = send_ureq(
             guard.agent,
-            Method::Post,
-            &guard.url,
+            Attempt {
+                method:         Method::Post,
+                url:            &guard.url,
+                repository_url: &guard.repository_url,
+                body:           &guard.request_body,
+                reach:          guard.reach,
+            },
             guard.headers.iter(),
-            &guard.request_body,
-            guard.reach,
         )
         .map(|response| {
             PendingResponse {
@@ -493,12 +503,16 @@ enum SendOutcome {
 
 fn send_once(
     agent: &'static Agent,
-    method: Method,
-    url: &str,
+    attempt: Attempt<'_>,
     header_lines: &[String],
-    body: &[u8],
-    reach: Reach,
 ) -> Result<SendOutcome, HttpError> {
+    let Attempt {
+        method,
+        url,
+        body,
+        reach,
+        ..
+    } = attempt;
     let sent = match method {
         Method::Get => {
             HttpClient::global().call_reaching(apply_headers(agent.get(url), header_lines), reach)
@@ -572,24 +586,21 @@ fn failed_response(failure: HttpFailure) -> UreqResponse {
 
 fn send_ureq(
     agent: &'static Agent,
-    method: Method,
-    url: &str,
+    attempt: Attempt<'_>,
     headers: impl IntoIterator<Item = impl AsRef<str>>,
-    body: &[u8],
-    reach: Reach,
 ) -> Result<UreqResponse, HttpError> {
     let mut header_lines = headers
         .into_iter()
         .map(|header| header.as_ref().to_owned())
         .collect::<Vec<_>>();
-    let host = auth::credential_host(url);
+    let host = auth::credential_host(attempt.repository_url);
 
     let mut sent_auth = has_authorization(&header_lines);
     if !sent_auth && let Some(known_host) = host.as_deref() {
         // auth failure gets 404 instead of 401
         // our own credential has to come before the configured one
-        let own = auth::cached_http_credential(known_host).or_else(|| {
-            extra_header::for_url(url, reach)
+        let own = auth::cached_http_credential(attempt.repository_url).or_else(|| {
+            extra_header::for_url(attempt.url, attempt.reach)
                 .iter()
                 .any(ExtraHeader::is_authorization)
                 .then(|| auth::token_or_netrc_credential(known_host))?
@@ -600,32 +611,22 @@ fn send_ureq(
         sent_auth = own.is_some();
     }
 
-    match send_once(agent, method, url, &header_lines, body, reach)? {
+    match send_once(agent, attempt, &header_lines)? {
         SendOutcome::Response(response) => Ok(ok_response(response)),
         SendOutcome::Failed(failure) => Ok(failed_response(failure)),
         SendOutcome::Unauthorized => {
-            retry_with_auth(
-                agent,
-                Attempt {
-                    method,
-                    url,
-                    body,
-                    reach,
-                },
-                header_lines,
-                host.as_deref(),
-                sent_auth,
-            )
+            retry_with_auth(agent, attempt, header_lines, host.as_deref(), sent_auth)
         },
     }
 }
 
 #[derive(Clone, Copy)]
 struct Attempt<'a> {
-    method: Method,
-    url:    &'a str,
-    body:   &'a [u8],
-    reach:  Reach,
+    method:         Method,
+    url:            &'a str,
+    repository_url: &'a str,
+    body:           &'a [u8],
+    reach:          Reach,
 }
 
 fn retry_with_auth(
@@ -638,19 +639,12 @@ fn retry_with_auth(
     let label = host.unwrap_or("the remote");
     let resolved = host
         .filter(|_| !sent_auth)
-        .and_then(auth::resolve_http_credential);
+        .and_then(|known_host| auth::resolve_http_credential(attempt.repository_url, known_host));
     let Some(cred) = resolved else {
         return Ok(failed_response(HttpFailure::no_usable_credential(label)));
     };
     header_lines.push(format!("Authorization: {}", cred.authorization()));
-    match send_once(
-        agent,
-        attempt.method,
-        attempt.url,
-        &header_lines,
-        attempt.body,
-        attempt.reach,
-    )? {
+    match send_once(agent, attempt, &header_lines)? {
         SendOutcome::Response(response) => Ok(ok_response(response)),
         SendOutcome::Failed(failure) => Ok(failed_response(failure)),
         SendOutcome::Unauthorized => Ok(failed_response(HttpFailure::no_usable_credential(label))),
@@ -672,17 +666,6 @@ fn redirected_base_url(actual_url: &str, base_url: &str, requested_url: &str) ->
         .strip_suffix(tail)
         .map(ToOwned::to_owned)
         .filter(|base| !base.is_empty())
-}
-
-fn replace_base_url(url: &str, base_url: &str, effective_base: &str) -> String {
-    url.strip_prefix(base_url).map_or_else(
-        || url.to_owned(),
-        |tail| {
-            let mut redirected = effective_base.to_owned();
-            redirected.push_str(tail);
-            redirected
-        },
-    )
 }
 
 pub(super) fn same_request_origin(left: &str, right: &str) -> bool {

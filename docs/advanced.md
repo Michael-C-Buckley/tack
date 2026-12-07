@@ -25,6 +25,13 @@ $ tack add tack manic:tack
 added tack  NEW -> a992d76 (2026-11-22)
 ````
 
+## repository-scoped Git credentials
+
+For `git+https://` pins, Tack passes the Git remote URL to the configured Git
+credential helper when it needs a helper credential. Set `credential.useHttpPath`
+to `true` in Git config to let helpers distinguish repositories on the same
+host. Tack caches the result per remote URL for the duration of the command.
+
 ## tree
 
 `tree` affords you a view of the current lock state. it prints each of your pins, then the flake inputs of each pin as its `flake.lock` has them, marking the ones that follow something else.

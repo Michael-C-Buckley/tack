@@ -191,29 +191,31 @@ impl fmt::Debug for HttpCredential {
     }
 }
 
+/// use the Git remote URL as the key so a helper credential stays with its
+/// repository across the advertisement and upload-pack requests
 fn http_credentials() -> &'static Mutex<HashMap<String, Option<HttpCredential>>> {
     static CREDENTIALS: OnceLock<Mutex<HashMap<String, Option<HttpCredential>>>> = OnceLock::new();
     CREDENTIALS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub(super) fn resolve_http_credential(host: &str) -> Option<HttpCredential> {
+pub(super) fn resolve_http_credential(repository_url: &str, host: &str) -> Option<HttpCredential> {
     let mut guard = http_credentials()
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    if let Some(cached) = guard.get(host) {
+    if let Some(cached) = guard.get(repository_url) {
         return cached.clone();
     }
-    let resolved = ladder_credential(host);
-    guard.insert(host.to_owned(), resolved.clone());
+    let resolved = ladder_credential(repository_url, host);
+    guard.insert(repository_url.to_owned(), resolved.clone());
     resolved
 }
 
-fn ladder_credential(host: &str) -> Option<HttpCredential> {
+fn ladder_credential(repository_url: &str, host: &str) -> Option<HttpCredential> {
     #[cfg(test)]
-    if let Some(seeded) = test_credential_override(host) {
+    if let Some(seeded) = test_credential_override(repository_url) {
         return Some(seeded);
     }
-    token_or_netrc_credential(host).or_else(|| git_helper_credential(host))
+    token_or_netrc_credential(host).or_else(|| git_helper_credential(repository_url))
 }
 
 /// git only asks a credential helper after a 401, so a helper login must not
@@ -225,11 +227,11 @@ pub(super) fn token_or_netrc_credential(host: &str) -> Option<HttpCredential> {
 }
 
 #[cfg(test)]
-fn test_credential_override(host: &str) -> Option<HttpCredential> {
+fn test_credential_override(repository_url: &str) -> Option<HttpCredential> {
     test_credentials()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .get(host)
+        .get(repository_url)
         .cloned()
 }
 
@@ -240,21 +242,21 @@ fn test_credentials() -> &'static Mutex<HashMap<String, HttpCredential>> {
 }
 
 #[cfg(test)]
-pub(super) fn seed_resolvable_credential(host: &str, username: &str, secret: &str) {
+pub(super) fn seed_resolvable_credential(repository_url: &str, username: &str, secret: &str) {
     test_credentials()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .insert(
-            host.to_owned(),
+            repository_url.to_owned(),
             HttpCredential::new(username.to_owned(), secret),
         );
 }
 
-pub(super) fn cached_http_credential(host: &str) -> Option<HttpCredential> {
+pub(super) fn cached_http_credential(repository_url: &str) -> Option<HttpCredential> {
     http_credentials()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .get(host)
+        .get(repository_url)
         .cloned()
         .flatten()
 }
@@ -327,8 +329,8 @@ fn netrc_contents() -> &'static [String] {
     })
 }
 
-/// credentials are cached per host, so never send them in cleartext off this
-/// machine. parsed as ureq dials it, gix reads `https://a?@b` as host `b`
+/// only use credentials over HTTPS or on loopback. parsed as ureq dials it,
+/// gix reads `https://a?@b` as host `b`
 pub(super) fn credential_host(url: &str) -> Option<String> {
     let uri = url.parse::<Uri>().ok()?;
     let host = uri.host()?;
@@ -385,7 +387,7 @@ fn netrc_tokens(contents: &str) -> Vec<String> {
     tokens
 }
 
-fn git_helper_credential(host: &str) -> Option<HttpCredential> {
+fn git_helper_credential(repository_url: &str) -> Option<HttpCredential> {
     let mut child = Command::new("git")
         .args(["credential", "fill"])
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -398,7 +400,7 @@ fn git_helper_credential(host: &str) -> Option<HttpCredential> {
         use std::io::Write as _;
 
         let mut stdin = child.stdin.take()?;
-        write!(stdin, "protocol=https\nhost={host}\n\n").ok()?;
+        write!(stdin, "url={repository_url}\n\n").ok()?;
     }
     let output = child.wait_with_output().ok()?;
     if !output.status.success() {

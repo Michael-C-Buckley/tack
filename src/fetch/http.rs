@@ -148,9 +148,10 @@ impl HttpClient {
         request: RequestBuilder<WithoutBody>,
         reach: Reach,
     ) -> Result<Response<Body>, ureq::Error> {
-        let Some(start) = request.uri_ref().map(ToString::to_string) else {
+        let Some(start_uri) = request.uri_ref().cloned() else {
             return request.call();
         };
+        let start = start_uri.to_string();
         let extra = extra_header::for_url(&start, reach);
         if extra.is_empty() {
             return request.call();
@@ -175,10 +176,17 @@ impl HttpClient {
             } else {
                 self.agent.get(&next)
             };
+            // A same-host Git redirect can still point at a different
+            // repository.
+            let same_git_path = next_request
+                .uri_ref()
+                .is_some_and(|uri| uri.path() == start_uri.path());
             if let Some(next_headers) = next_request.headers_mut() {
                 next_headers.clone_from(&headers);
-                if !same_origin {
+                if !same_origin || (reach == Reach::GitTransport && !same_git_path) {
                     next_headers.remove(AUTHORIZATION);
+                }
+                if !same_origin {
                     next_headers.remove(COOKIE);
                 }
             }

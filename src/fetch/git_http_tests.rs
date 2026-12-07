@@ -13,12 +13,14 @@ use std::{
     time::Duration,
 };
 
+use gix_transport::client::blocking_io::http::{
+    Http as _,
+    PostBodyDataKind,
+};
+
 use super::{
-    Method,
-    Reach,
+    UreqHttp,
     auth,
-    http,
-    send_ureq,
 };
 
 fn read_request(stream: &mut TcpStream) -> Option<String> {
@@ -48,58 +50,63 @@ fn write_response(stream: &mut TcpStream, head: &str, body: &str) {
 }
 
 #[test]
-fn unauthorized_request_resolves_credential_and_retries_with_authorization() {
-    let host = "127.0.0.1";
-    auth::seed_resolvable_credential(host, "atagen", "s3cr3t");
-    let listener = TcpListener::bind((host, 0)).unwrap();
-    let url = format!(
-        "http://{}/repo.git/info/refs?service=git-upload-pack",
-        listener.local_addr().unwrap()
-    );
+fn credential_lookup_and_cache_are_scoped_to_the_repository() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let first = format!("{origin}/first.git");
+    let second = format!("{origin}/second.git");
+    auth::seed_resolvable_credential(&first, "git", "first");
+    auth::seed_resolvable_credential(&second, "git", "second");
+
     let server = thread::spawn(move || {
-        let mut requests = Vec::new();
-        for _ in 0..2_u8 {
+        let first_refs = "/first.git/info/refs?service=git-upload-pack";
+        let second_refs = "/second.git/info/refs?service=git-upload-pack";
+        for (path, expected_auth) in [
+            (first_refs, None),
+            (first_refs, Some("Basic Z2l0OmZpcnN0")),
+            (second_refs, None),
+            (second_refs, Some("Basic Z2l0OnNlY29uZA==")),
+            ("/first.git/git-upload-pack", Some("Basic Z2l0OmZpcnN0")),
+        ] {
             let (mut stream, _) = listener.accept().unwrap();
             let request = read_request(&mut stream).unwrap();
-            let authorized = request
-                .lines()
-                .any(|line| line.to_ascii_lowercase().starts_with("authorization:"));
-            if authorized {
+            assert_eq!(request.split_whitespace().nth(1), Some(path));
+            let auth = request.lines().find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.eq_ignore_ascii_case("authorization")
+                    .then(|| value.trim())
+            });
+            assert_eq!(auth, expected_auth);
+            if expected_auth.is_some() {
                 write_response(&mut stream, "200 OK", "refs");
-                requests.push(request);
-                break;
+            } else {
+                write_response(
+                    &mut stream,
+                    "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"git\"",
+                    "",
+                );
             }
-            write_response(
-                &mut stream,
-                "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"git\"",
-                "",
-            );
-            requests.push(request);
         }
-        requests
     });
 
-    let response = send_ureq(
-        http::agent(),
-        Method::Get,
-        &url,
-        Vec::<String>::new(),
-        &[],
-        Reach::GitTransport,
-    )
-    .unwrap();
-
-    assert!(response.headers.is_ok());
-    let requests = server.join().unwrap();
-    assert_eq!(requests.len(), 2);
-    assert!(
-        !requests[0]
-            .lines()
-            .any(|line| line.to_ascii_lowercase().starts_with("authorization:"))
-    );
-    assert!(
-        requests[1]
-            .to_ascii_lowercase()
-            .contains("authorization: basic yxrhz2vuonmzy3izda==")
-    );
+    let mut transport = UreqHttp::default();
+    for repository in [&first, &second] {
+        let url = format!("{repository}/info/refs?service=git-upload-pack");
+        let mut response = transport.get(&url, repository, [] as [&str; 0]).unwrap();
+        let mut body = String::new();
+        response.body.read_to_string(&mut body).unwrap();
+        assert_eq!(body, "refs");
+    }
+    let mut response = transport
+        .post(
+            &format!("{first}/git-upload-pack"),
+            &first,
+            [] as [&str; 0],
+            PostBodyDataKind::BoundedAndFitsIntoMemory,
+        )
+        .unwrap();
+    let mut body = String::new();
+    response.body.read_to_string(&mut body).unwrap();
+    assert_eq!(body, "refs");
+    server.join().unwrap();
 }
